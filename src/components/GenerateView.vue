@@ -82,16 +82,16 @@
       <button
         type="button"
         class="btn btn-primary btn-lg font-bold text-sm gap-2 w-full sm:w-auto"
-        :disabled="!canGenerate"
-        :class="{ 'opacity-50 cursor-not-allowed': !canGenerate }"
-        @click="generate"
+        :disabled="!canGenerate || isGenerating"
+        :class="{ 'opacity-50 cursor-not-allowed': !canGenerate || isGenerating }"
+        @click="generateAsync"
       >
         <Zap class="w-4 h-4" />
         Generar horarios
       </button>
 
-      <div v-if="progress" class="flex items-center gap-2 text-sm text-on-surface-variant">
-        <div class="w-4 h-4 border-2 border-primary border-t-transparent rounded-full animate-spin"></div>
+      <div v-if="isGenerating || progress" class="flex items-center gap-2 text-sm text-on-surface-variant">
+        <div v-if="isGenerating" class="w-4 h-4 border-2 border-primary border-t-transparent rounded-full animate-spin"></div>
         {{ progress }}
       </div>
     </div>
@@ -102,6 +102,7 @@
         type="button"
         class="btn btn-outline btn-sm text-xs gap-1.5 font-medium"
         @click="store.currentStep = 'review'"
+        :disabled="isGenerating"
       >
         <ArrowLeft class="w-3.5 h-3.5" />
         Volver
@@ -111,7 +112,7 @@
 </template>
 
 <script setup>
-import { ref, reactive, computed } from 'vue'
+import { ref, reactive, computed, nextTick } from 'vue'
 import { useScheduleStore } from '@/store'
 import { useGenerator } from '@/composables/useGenerator'
 import { usePersistence } from '@/composables/usePersistence'
@@ -127,6 +128,7 @@ const store = useScheduleStore()
 const { generateCombinations } = useGenerator()
 const { saveState } = usePersistence()
 const progress = ref('')
+const isGenerating = ref(false)
 
 const preferences = reactive({
   minDays: false,
@@ -139,19 +141,43 @@ const totalCourses = computed(() => store.courses.length)
 const selectedCount = computed(() => store.selectedCourseIds.length)
 const canGenerate = computed(() => selectedCount.value > 0)
 
-function generate() {
-  if (!canGenerate.value) return
-  progress.value = 'Generando combinaciones...'
-  const combos = generateCombinations(preferences)
-  if (combos.length === 0) {
-    progress.value = 'No se encontraron combinaciones validas.'
-    return
-  }
-  progress.value = `Se encontraron ${combos.length} combinaciones.`
-  saveState()
-  setTimeout(() => {
-    store.currentStep = 'results'
-  }, 800)
+function generateAsync() {
+  if (!canGenerate.value || isGenerating.value) return
+
+  isGenerating.value = true
+  progress.value = 'Preparando generación...'
+
+  // Usar nextTick para que la UI se actualice antes de empezar el cálculo pesado
+  nextTick(() => {
+    // Usamos setTimeout para liberar el hilo principal y permitir que el navegador pinte el spinner
+    setTimeout(() => {
+      try {
+        progress.value = 'Generando combinaciones (puede tomar unos segundos)...'
+        const startTime = performance.now()
+
+        const combos = generateCombinations(preferences)
+
+        const endTime = performance.now()
+        const elapsed = ((endTime - startTime) / 1000).toFixed(1)
+
+        if (combos.length === 0) {
+          progress.value = `No se encontraron combinaciones válidas. (${elapsed}s)`
+        } else {
+          progress.value = `Se encontraron ${combos.length} combinaciones. (${elapsed}s)`
+          saveState()
+          // Pequeño retraso para que el usuario vea el mensaje antes de cambiar de vista
+          setTimeout(() => {
+            store.currentStep = 'results'
+          }, 300)
+        }
+      } catch (error) {
+        console.error(error)
+        progress.value = 'Error al generar combinaciones. Intenta con menos cursos.'
+      } finally {
+        isGenerating.value = false
+      }
+    }, 50) // 50ms para dar tiempo a que el DOM se actualice
+  })
 }
 </script>
 

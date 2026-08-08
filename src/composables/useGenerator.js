@@ -18,49 +18,29 @@ export function useGenerator() {
         return []
       }
     }
-    // Generar todas las combinaciones posibles
+
     const combos = getCombinationsWithPruning(courses, preferences)
     if (combos.length === 0) return []
 
-    // --- FILTRO ESTRICTO según preferencias ---
-    let filtered = combos
-
-    if (preferences.noEarly) {
-      filtered = filtered.filter(combo => {
-        // Revisar todas las sesiones de la combinación
-        const allSessions = combo.flatMap(item => item.sessions)
-        // Si alguna sesión empieza antes de las 8:00, descartar
-        return !allSessions.some(s => parseTime(s.start) < 8 * 60)
-      })
-    }
-
-    if (preferences.noLate) {
-      filtered = filtered.filter(combo => {
-        const allSessions = combo.flatMap(item => item.sessions)
-        // Si alguna sesión termina después de las 18:00, descartar
-        return !allSessions.some(s => parseTime(s.end) > 18 * 60)
-      })
-    }
-
-    // Si después del filtro no queda nada, mostrar mensaje y devolver vacío
-    if (filtered.length === 0) {
-      let msg = 'No se encontraron horarios que cumplan con las restricciones.'
-      if (preferences.noEarly) msg += ' Todos los horarios disponibles tienen clases antes de las 8:00.'
-      if (preferences.noLate) msg += ' Todos los horarios disponibles tienen clases después de las 18:00.'
-      alert(msg)
-      return []
-    }
-
-    // --- Puntuación y ordenamiento (sobre las combinaciones filtradas) ---
-    const scored = filtered.map(combo => {
+    const scored = combos.map(combo => {
       const metrics = computeMetrics(combo)
       let score = 0
       score += metrics.daysUsed * 10
       if (preferences.minGaps) score += metrics.gaps * 1.5
       else score += metrics.gaps * 0.5
 
-      // Ya no penalizamos temprano/tarde porque ya filtramos
-      // pero mantenemos la duración total
+      if (preferences.noEarly) {
+        const firstMin = parseTime(metrics.first)
+        if (firstMin < 8 * 60) {
+          score += (8 * 60 - firstMin) * 20
+        }
+      }
+      if (preferences.noLate) {
+        const lastMin = parseTime(metrics.last)
+        if (lastMin > 18 * 60) {
+          score += (lastMin - 18 * 60) * 20
+        }
+      }
       const totalDuration = parseTime(metrics.last) - parseTime(metrics.first)
       score += totalDuration * 0.1
       return { combo, score, metrics }
@@ -74,83 +54,92 @@ export function useGenerator() {
 
   function getCombinationsWithPruning(courses, preferences) {
     const results = []
-    const MAX_COMBOS = 50000
+    const MAX_COMBOS = 80000 // Un poco más bajo para evitar bloqueo
 
+    // Ordenar cursos: primero los que tienen menos grupos
     const sortedCourses = [...courses].sort((a, b) => {
       const aGroups = a.groups.filter(g => g.sessions.length > 0).length
       const bGroups = b.groups.filter(g => g.sessions.length > 0).length
-      return aGroups - bGroups
+      if (aGroups !== bGroups) return aGroups - bGroups
+      const aSessions = a.groups.reduce((sum, g) => sum + g.sessions.length, 0)
+      const bSessions = b.groups.reduce((sum, g) => sum + g.sessions.length, 0)
+      return aSessions - bSessions
     })
 
-    function backtrack(idx, currentCombo, selectedSessions) {
+    // Pre-calcular para cada grupo: lista de intervalos (day, start, end) y puntuación de "tempranidad"
+    const enrichedCourses = sortedCourses.map(course => {
+      const enrichedGroups = course.groups
+        .filter(g => g.sessions.length > 0)
+        .map(group => {
+          const sessions = group.sessions.map(s => ({
+            day: s.day,
+            start: parseTime(s.start),
+            end: parseTime(s.end)
+          }))
+          // Calcular el inicio más temprano del grupo (para ordenar)
+          const earliestStart = sessions.length > 0 ? Math.min(...sessions.map(s => s.start)) : Infinity
+          return { ...group, sessions, earliestStart }
+        })
+      return { ...course, groups: enrichedGroups }
+    })
+
+    // Función rápida de conflicto
+    function hasConflict(groupSessions, selectedIntervals) {
+      // selectedIntervals es un array de { day, start, end }
+      for (const s of groupSessions) {
+        for (const sel of selectedIntervals) {
+          if (s.day === sel.day && areTimesOverlap(s.start, s.end, sel.start, sel.end)) {
+            return true
+          }
+        }
+      }
+      return false
+    }
+
+    function backtrack(idx, currentCombo, selectedIntervals) {
       if (results.length >= MAX_COMBOS) return
-      if (idx === sortedCourses.length) {
+      if (idx === enrichedCourses.length) {
         results.push([...currentCombo])
         return
       }
-      const course = sortedCourses[idx]
-      let candidateGroups = course.groups.filter(g => g.sessions.length > 0)
 
-      // Ordenar grupos: si se pide evitar temprano, poner primero los que empiezan más tarde
+      const course = enrichedCourses[idx]
+      let candidateGroups = course.groups
+
+      // Si se pide evitar temprano, ordenar grupos por earliestStart descendente (más tarde primero)
       if (preferences.noEarly) {
-        candidateGroups.sort((a, b) => {
-          const aStart = Math.min(...a.sessions.map(s => parseTime(s.start)))
-          const bStart = Math.min(...b.sessions.map(s => parseTime(s.start)))
-          return bStart - aStart
-        })
+        candidateGroups = [...candidateGroups].sort((a, b) => b.earliestStart - a.earliestStart)
       }
+      // También ordenar por número de sesiones (menos primero)
+      candidateGroups.sort((a, b) => a.sessions.length - b.sessions.length)
 
       for (const group of candidateGroups) {
-        let conflict = false
-        // Verificar solapamiento
-        for (const existing of selectedSessions) {
-          for (const ses1 of group.sessions) {
-            for (const ses2 of existing) {
-              if (ses1.day === ses2.day) {
-                const a1 = parseTime(ses1.start)
-                const a2 = parseTime(ses1.end)
-                const b1 = parseTime(ses2.start)
-                const b2 = parseTime(ses2.end)
-                if (areTimesOverlap(a1, a2, b1, b2)) {
-                  conflict = true
-                  break
-                }
-              }
-              if (conflict) break
-            }
-            if (conflict) break
-          }
-          if (conflict) break
-        }
+        if (hasConflict(group.sessions, selectedIntervals)) continue
 
         // Verificar pausas
-        if (!conflict) {
-          for (const ses of group.sessions) {
-            const sStart = parseTime(ses.start)
-            const sEnd = parseTime(ses.end)
-            for (const br of store.breaks) {
-              const bStart = parseTime(br.start)
-              const bEnd = parseTime(br.end)
-              if (areTimesOverlap(sStart, sEnd, bStart, bEnd)) {
-                conflict = true
-                break
-              }
+        let conflictWithBreak = false
+        for (const s of group.sessions) {
+          for (const br of store.breaks) {
+            const bStart = parseTime(br.start)
+            const bEnd = parseTime(br.end)
+            if (areTimesOverlap(s.start, s.end, bStart, bEnd)) {
+              conflictWithBreak = true
+              break
             }
-            if (conflict) break
           }
+          if (conflictWithBreak) break
         }
+        if (conflictWithBreak) continue
 
-        if (!conflict) {
-          currentCombo.push({
-            courseId: course.id,
-            groupId: group.id,
-            sessions: group.sessions
-          })
-          selectedSessions.push(group.sessions)
-          backtrack(idx + 1, currentCombo, selectedSessions)
-          currentCombo.pop()
-          selectedSessions.pop()
-        }
+        currentCombo.push({
+          courseId: course.id,
+          groupId: group.id,
+          sessions: group.sessions.map(s => ({ ...s, start: formatTime(s.start), end: formatTime(s.end) }))
+        })
+        // Añadir los intervalos seleccionados
+        const newIntervals = selectedIntervals.concat(group.sessions)
+        backtrack(idx + 1, currentCombo, newIntervals)
+        currentCombo.pop()
 
         if (results.length >= MAX_COMBOS) break
       }
@@ -159,7 +148,7 @@ export function useGenerator() {
     backtrack(0, [], [])
 
     if (results.length >= MAX_COMBOS) {
-      alert(`Se generaron solo las primeras ${MAX_COMBOS} combinaciones. Es posible que algunas opciones no se hayan explorado.`)
+      console.warn(`Límite de ${MAX_COMBOS} combinaciones alcanzado.`)
     }
     return results
   }
@@ -197,4 +186,10 @@ export function useGenerator() {
   }
 
   return { generateCombinations, computeMetrics }
+}
+
+function formatTime(min) {
+  const h = Math.floor(min / 60)
+  const m = min % 60
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`
 }
